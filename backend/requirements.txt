@@ -1,0 +1,11 @@
+# backend/main.py (FastAPI 로컬 세그멘테이션 서버) 의존성
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9   # 파일 업로드(multipart/form-data)
+numpy>=1.24
+scipy>=1.11               # HU 분할 후처리(형태학 연산)
+SimpleITK>=2.3            # TotalSegmentator 결과를 DICOM 격자로 리샘플
+
+# [선택] AI 분할 — 설치하면 /segment/ai 가 활성화된다.
+# 라이선스 주의: task=total 외 일부 태스크(tissue_types 등)는 상업 사용 시 별도 라이선스 필요.
+# TotalSegmentator>=2.0

@@ -5,7 +5,8 @@ import cornerstoneTools from 'cornerstone-tools';
 import dicomParser from 'dicom-parser';
 import ThresholdBrushTool from '../utils/ThresholdBrushTool';
 import SegmentationEraserTool from '../utils/SegmentationEraserTool';
-import type { Mask } from '../types/mask';
+import { huPreset, type Mask } from '../types/mask';
+import { pixelSpacingOf, formatDistance, formatArea } from '../utils/measurement';
 
 export interface DicomMetadata {
     modality: string;
@@ -26,46 +27,48 @@ interface TissueType {
     huMax: number;
 }
 
+const huRange = (id: string) => { const p = huPreset(id); return { huMin: p.huMin, huMax: p.huMax }; };
+
 const TISSUE_TYPES: TissueType[] = [
     {
         id: 'bone',    label: 'bone',             labelShort: 'bone',
         segmentIndex: 1, color: [255, 128, 153, 255], colorCss: 'rgb(255,128,153)',
-        huMin: 150,   huMax: 2000,
+        ...huRange('bone'),
     },
     {
         id: 'liver',   label: '간 (Liver)',       labelShort: '간',
         segmentIndex: 2, color: [224, 120,  64, 255], colorCss: 'rgb(224,120,64)',
-        huMin: 40,    huMax: 80,
+        ...huRange('liver'),
     },
     {
         id: 'kidney',  label: '신장 (Kidney)',    labelShort: '신장',
         segmentIndex: 3, color: [224,  64,  64, 255], colorCss: 'rgb(224,64,64)',
-        huMin: 20,    huMax: 60,
+        ...huRange('kidney'),
     },
     {
         id: 'lung',    label: '폐 (Lung)',         labelShort: '폐',
         segmentIndex: 4, color: [ 80, 190, 255, 255], colorCss: 'rgb(80,190,255)',
-        huMin: -1000, huMax: -400,
+        ...huRange('lung'),
     },
     {
         id: 'spleen',  label: '비장 (Spleen)',     labelShort: '비장',
         segmentIndex: 5, color: [160,  64, 204, 255], colorCss: 'rgb(160,64,204)',
-        huMin: 35,    huMax: 65,
+        ...huRange('spleen'),
     },
     {
         id: 'heart',   label: '심장 (Heart)',      labelShort: '심장',
         segmentIndex: 6, color: [255, 102, 153, 255], colorCss: 'rgb(255,102,153)',
-        huMin: 25,    huMax: 55,
+        ...huRange('heart'),
     },
     {
         id: 'fat',     label: '지방 (Fat)',         labelShort: '지방',
         segmentIndex: 7, color: [180, 220,  80, 255], colorCss: 'rgb(180,220,80)',
-        huMin: -150,  huMax: -50,
+        ...huRange('fat'),
     },
     {
         id: 'custom',  label: '직접 설정',           labelShort: 'Custom',
         segmentIndex: 8, color: [200,  80, 255, 255], colorCss: 'rgb(200,80,255)',
-        huMin: -200,  huMax: 1000,
+        ...huRange('custom'),
     },
 ];
 
@@ -77,11 +80,13 @@ export interface MeasItem {
     type: 'ruler' | 'roi';
     sliceIdx: number;
     pts: MeasPt[];
-    distMm?: number;        // ruler: distance in mm
+    distMm?: number;        // ruler: distance in mm (uncalibrated 이면 픽셀 단위)
     stats?: {               // roi: HU statistics
         mean: number; std: number; min: number; max: number;
         areaCm2: number; count: number;
     };
+    /** PixelSpacing 이 없어 실제 크기(mm)로 환산할 수 없는 측정 */
+    uncalibrated?: boolean;
 }
 
 // Segment colour LUT — rebuilt dynamically from extMasks.
@@ -920,8 +925,7 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
             if (count === 0) return null;
             const mean = sum / count;
             const std = Math.sqrt(Math.max(0, sum2 / count - mean * mean));
-            const colSp = image.columnPixelSpacing ?? 1;
-            const rowSp = image.rowPixelSpacing ?? 1;
+            const { col: colSp, row: rowSp } = pixelSpacingOf(image);
             const areaCm2 = ((x2 - x1) * colSp * (y2 - y1) * rowSp) / 100; // mm² → cm²
             return { mean, std, min: mn, max: mx, areaCm2, count };
         } catch { return null; }
@@ -946,8 +950,7 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
         const sliceIdx = currentIndexRef.current ?? 0;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const image = element ? cornerstone.getImage(element) as any : null;
-        const colSp = image?.columnPixelSpacing ?? 1;
-        const rowSp = image?.rowPixelSpacing ?? 1;
+        const { col: colSp, row: rowSp, known: spacingKnown } = pixelSpacingOf(image);
         const toC = (imgX: number, imgY: number) => imageToMeasCanvas(imgX, imgY);
 
         // Draw committed items for current slice
@@ -966,9 +969,11 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
                 [c1, c2].forEach(p => { ctx.beginPath(); ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2); ctx.fill(); });
                 if (item.distMm != null) {
                     const lx = (c1.x + c2.x) / 2, ly = (c1.y + c2.y) / 2;
-                    ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(lx + 3, ly - 15, 72, 18);
-                    ctx.fillStyle = '#FFE44D'; ctx.font = 'bold 12px monospace';
-                    ctx.fillText(`${item.distMm.toFixed(1)} mm`, lx + 6, ly - 1);
+                    const label = formatDistance(item.distMm, item.uncalibrated);
+                    ctx.font = 'bold 12px monospace';
+                    ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(lx + 3, ly - 15, ctx.measureText(label).width + 8, 18);
+                    ctx.fillStyle = item.uncalibrated ? '#F59E0B' : '#FFE44D';
+                    ctx.fillText(label, lx + 6, ly - 1);
                 }
                 ctx.restore();
             }
@@ -985,9 +990,9 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
                 ctx.fillStyle = 'rgba(74,222,128,0.08)'; ctx.fillRect(rx, ry, rw, rh);
                 if (item.stats) {
                     const s = item.stats;
-                    const lines = [`Mean ${s.mean.toFixed(0)} HU`, `SD ${s.std.toFixed(0)}`, `Min ${s.min.toFixed(0)} / Max ${s.max.toFixed(0)}`, `Area ${s.areaCm2.toFixed(2)} cm²`];
+                    const lines = [`Mean ${s.mean.toFixed(0)} HU`, `SD ${s.std.toFixed(0)}`, `Min ${s.min.toFixed(0)} / Max ${s.max.toFixed(0)}`, `Area ${formatArea(s.areaCm2, s.count, item.uncalibrated)}`];
                     const bx = rx + rw + 5, by = ry;
-                    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(bx, by, 138, lines.length * 15 + 6);
+                    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(bx, by, item.uncalibrated ? 200 : 138, lines.length * 15 + 6);
                     ctx.fillStyle = '#4ADE80'; ctx.font = '11px monospace';
                     lines.forEach((l, i) => ctx.fillText(l, bx + 4, by + 15 * (i + 1)));
                 }
@@ -1012,9 +1017,11 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
                     ctx.setLineDash([]);
                     ctx.fillStyle = '#FFE44D'; ctx.beginPath(); ctx.arc(c1.x, c1.y, 3, 0, Math.PI * 2); ctx.fill();
                     const lx = (c1.x + c2.x) / 2, ly = (c1.y + c2.y) / 2;
-                    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(lx + 3, ly - 15, 72, 18);
-                    ctx.fillStyle = '#FFE44D'; ctx.font = '11px monospace';
-                    ctx.fillText(`${d.toFixed(1)} mm`, lx + 6, ly - 1);
+                    const label = formatDistance(d, !spacingKnown);
+                    ctx.font = '11px monospace';
+                    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(lx + 3, ly - 15, ctx.measureText(label).width + 8, 18);
+                    ctx.fillStyle = spacingKnown ? '#FFE44D' : '#F59E0B';
+                    ctx.fillText(label, lx + 6, ly - 1);
                     ctx.restore();
                 }
             }
@@ -2111,8 +2118,7 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
                         const element = elementRef.current;
                         // eslint-disable-next-line @typescript-eslint/no-explicit-any
                         const csImg = element ? cornerstone.getImage(element) as any : null;
-                        const colSp = csImg?.columnPixelSpacing ?? 1;
-                        const rowSp = csImg?.rowPixelSpacing ?? 1;
+                        const { col: colSp, row: rowSp, known: spacingKnown } = pixelSpacingOf(csImg);
 
                         const p1 = measDrawRef.current.pts[0];
                         const newItem: MeasItem = {
@@ -2120,6 +2126,7 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
                             type: tool as 'ruler' | 'roi',
                             sliceIdx: currentIndexRef.current ?? 0,
                             pts: [p1, img],
+                            uncalibrated: !spacingKnown,
                         };
 
                         if (tool === 'ruler') {
@@ -2226,7 +2233,7 @@ const CornerstoneViewer: React.FC<CornerstoneViewerProps> = (props: CornerstoneV
                             </span>
                             <span className="text-slate-300">
                                 {item.type === 'ruler' && item.distMm != null
-                                    ? `${item.distMm.toFixed(1)} mm`
+                                    ? formatDistance(item.distMm, item.uncalibrated)
                                     : item.stats
                                         ? `${item.stats.mean.toFixed(0)} HU ±${item.stats.std.toFixed(0)}`
                                         : '—'

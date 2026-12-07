@@ -7,7 +7,8 @@
  * 실행:   py -m uvicorn backend.main:app --port 8765  (프로젝트 루트에서)
  */
 
-const LOCAL_BACKEND_URL = import.meta.env.VITE_LOCAL_BACKEND_URL ?? 'http://localhost:8765';
+// 백엔드는 127.0.0.1 에만 바인딩된다 (localhost 가 ::1 로 해석되는 환경 대비)
+export const LOCAL_BACKEND_URL = import.meta.env.VITE_LOCAL_BACKEND_URL ?? 'http://127.0.0.1:8765';
 
 // ── 타입 ──────────────────────────────────────────────────────────────────
 

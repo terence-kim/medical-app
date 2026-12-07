@@ -5,6 +5,8 @@
  *   JSON {
  *     version: '1.1'
  *     createdAt: ISO string
+ *     software: 'MediSeg x.y.z (RUO)'   ← 1.1 이후 추가 (선택)
+ *     intendedUse: RUO 고지 문구         ← 1.1 이후 추가 (선택)
  *     dims: { volW, volH, volD, xyScale, zStep }
  *     masks: Mask[]
  *     data: base64-encoded Uint8Array  ← VTK 볼륨 (volW*volH*volD)
@@ -16,6 +18,7 @@
  */
 
 import type { Mask } from '../types/mask';
+import { APP_SIGNATURE, RUO_NOTICE_EN } from '../config/appInfo';
 
 // ── 타입 ────────────────────────────────────────────────────────────────────
 
@@ -30,6 +33,10 @@ export interface SegDims {
 export interface SegmentationFile {
     version: '1.1';
     createdAt: string;
+    /** 저장한 소프트웨어 이름·버전 (추적성) */
+    software?: string;
+    /** 사용 목적 고지 */
+    intendedUse?: string;
     dims: SegDims;
     masks: Mask[];
     data: string;   // base64-encoded Uint8Array
@@ -49,6 +56,8 @@ export function downloadSegmentation(
     const seg: SegmentationFile = {
         version: '1.1',
         createdAt: new Date().toISOString(),
+        software: APP_SIGNATURE,
+        intendedUse: RUO_NOTICE_EN,
         dims,
         masks: masks.map(m => ({ ...m })),
         data: uint8ToBase64(labelmap),
