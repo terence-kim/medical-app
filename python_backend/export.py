@@ -9,9 +9,9 @@ export.py
   - Per-organ NIfTI    ← 장기별 바이너리 마스크 개별 파일 저장
 """
 
-import json
 from __future__ import annotations   # Python 3.8+ 타입 힌트 호환
 
+import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple

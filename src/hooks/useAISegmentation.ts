@@ -153,8 +153,8 @@ export function useAISegmentation(): UseAISegmentationReturn {
       setProgress(100);
       setStatus('done');
       setStatusMsg(
-        `✅ AI 세그멘테이션 완료 — ` +
-        `뼈·폐·간·신장·결절 탐지 (${localRes.durationMs.toFixed(0)}ms)`
+        `✅ HU 임계값 분할 완료 (연구용 참고 결과) — ` +
+        `뼈·폐·지방 + 연부조직 참고 범위 (${localRes.durationMs.toFixed(0)}ms)`
       );
 
     } catch (err) {

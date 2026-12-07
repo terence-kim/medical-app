@@ -1,26 +1,20 @@
 /**
  * MaskPanel v3 — 세그멘테이션 워크플로 패널
  *
- * 설계 원칙 (코어라인·Lunit·Aidoc R&D 기반):
+ * 설계 원칙:
  * 1. 명확한 3단계 워크플로 유도  (장기선택 → 분할실행 → 2D보정)
  * 2. 탭으로 기능 분리             (세그멘테이션 / 브러시 / 파일)
  * 3. 장기 카드별 HU 범위 인라인 표시/편집
  * 4. 기본값 리셋 버튼으로 HU 오작동 방지
  */
 import { useState, useRef } from 'react';
-import type { Mask } from '../types/mask';
+import { huPreset, type Mask } from '../types/mask';
 
-// ── 임상 기본 HU 범위 (대한영상의학회 / Radiopaedia 기준) ─────────────────────
-const CLINICAL_HU: Record<string, { huMin: number; huMax: number }> = {
-    bone:   { huMin: 200,   huMax: 2000  },
-    liver:  { huMin: 40,    huMax: 75    },
-    kidney: { huMin: 25,    huMax: 60    },
-    lung:   { huMin: -950,  huMax: -300  },
-    spleen: { huMin: 35,    huMax: 65    },
-    heart:  { huMin: 25,    huMax: 55    },
-    fat:    { huMin: -190,  huMax: -50   },
-    custom: { huMin: -200,  huMax: 200   },
-};
+// ── 기본 HU 범위: shared/hu-presets.json (프론트/백엔드 단일 출처) ─────────────
+// reference=true 인 연부조직 범위는 근육·혈액·조영 증강과 겹치므로 참고용이다.
+const CLINICAL_HU: Record<string, { huMin: number; huMax: number; huReference: boolean }> = Object.fromEntries(
+    ['bone', 'liver', 'kidney', 'lung', 'spleen', 'heart', 'fat', 'custom'].map(id => [id, huPreset(id)]),
+);
 
 const SEGMENT_PRESETS = [
     { id: 'bone',   emoji: '🦴', name: 'Bone',   colorCss: '#FF8099', color: [255,128,153] as [number,number,number], segmentIndex: 1 },
@@ -332,6 +326,13 @@ export default function MaskPanel({
                                             <span className="text-[9px] text-slate-600 font-mono">
                                                 HU {mask.huMin} ~ {mask.huMax}
                                             </span>
+                                            {defaults.huReference && mask.id !== 'custom' && (
+                                                <span
+                                                    title="이 범위는 근육·혈액·조영 증강과 겹쳐 HU 만으로는 장기를 구분할 수 없습니다. 브러시 게이트용 참고 범위이며, 장기 분할은 AI 결과를 확인해 사용하세요."
+                                                    className="ml-1 text-[9px] px-1 rounded border border-amber-700/60 text-amber-400/90">
+                                                    참고용
+                                                </span>
+                                            )}
                                         </div>
 
                                         {/* 아이콘 버튼들 */}

@@ -22,6 +22,8 @@ import type { Vector3 } from '@kitware/vtk.js/types';
 import type { mat3 } from 'gl-matrix';
 import { createVolumeFromFiles, type VolumeResult } from '../utils/volumeLoader';
 import type { Mask } from '../types/mask';
+import { mapToVolumeGrid, type AILabelVolume } from '../utils/aiLabelVolume';
+import { signStl } from '../utils/exportSignature';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type VtkActorInstance = any;
@@ -149,8 +151,8 @@ interface VTKViewerProps {
     // ── 세그멘테이션 전용 실행 ref (3D 메쉬 생성 없이 분할만) ─────────────
     /** HU 임계값 분할만 실행 (3D 메쉬 생성 없음) */
     huSegmentOnlyRef?: React.MutableRefObject<(() => Promise<void>) | null>;
-    /** AI 분할만 실행 (3D 메쉬 생성 없음) */
-    aiSegmentRef?: React.MutableRefObject<(() => Promise<void>) | null>;
+    /** AI(TotalSegmentator) 결과를 현재 볼륨 격자에 맞춰 적용 */
+    aiSegmentRef?: React.MutableRefObject<((seg: AILabelVolume) => Promise<void>) | null>;
     /** 3D 메쉬만 생성 (세그멘테이션 재실행 없음) */
     meshOnlyRef?: React.MutableRefObject<(() => Promise<void>) | null>;
 }
@@ -1291,11 +1293,12 @@ function VTKViewer({ files, masks = [], selectedMaskIds = [], onError, onGenerat
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 const writeSTL = (vtkSTLWriter as any).STATIC?.writeSTL;
                 if (!writeSTL) { console.warn('writeSTL not found'); return; }
-                const stlData = writeSTL(pd);
-                const blob = new Blob([stlData], { type: 'application/octet-stream' });
+                // 헤더에 SW 버전·RUO 표시를 기록 (추적성)
+                const stlData = signStl(writeSTL(pd), id);
+                const blob = new Blob([stlData as BlobPart], { type: 'application/octet-stream' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
-                a.href = url; a.download = `${id}_mesh.stl`; a.click();
+                a.href = url; a.download = `${id}_mesh_RUO.stl`; a.click();
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
             } catch (e) { console.warn('STL export failed for', id, e); }
         });
@@ -1432,14 +1435,28 @@ function VTKViewer({ files, masks = [], selectedMaskIds = [], onError, onGenerat
     // ── aiSegmentRef: AI 분할 (백엔드 호출) ─────────────────────────────────
     useEffect(() => {
         if (!aiSegmentRef) return;
-        aiSegmentRef.current = async () => {
+        aiSegmentRef.current = async (seg) => {
             // 볼륨이 없으면 먼저 로드
             if (!volumeMetadataRef.current) {
                 await generate3DVolumeRef.current();
             }
-            // App.tsx의 AI 분할 핸들러가 실제 작업 수행
-            // (이 ref는 App.tsx에서 override 됨)
+            const meta = volumeMetadataRef.current;
+            if (!meta) throw new Error('3D 볼륨을 만들 수 없어 AI 결과를 적용하지 못했습니다.');
+            const [W, H, D] = meta.dimensions as number[];
+            const labelmap = mapToVolumeGrid(seg, {
+                dims: [W, H, D],
+                originZ: (meta.origin as number[])[2],
+                spacingZ: (meta.spacing as number[])[2],
+                xyScale: meta.xyScale,
+                origCols: meta.origCols,
+                origRows: meta.origRows,
+            });
+            // loadSegRef 와 같은 경로로 적용: 3D 마스크 + 메쉬 재생성 + 2D 동기화
+            loadSegRef?.current?.(labelmap, {
+                volW: W, volH: H, volD: D, xyScale: meta.xyScale, zStep: meta.zStep,
+            });
         };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [aiSegmentRef]);
 
     // ── meshOnlyRef: 3D 메쉬만 생성 (분할 재실행 없음) ───────────────────────

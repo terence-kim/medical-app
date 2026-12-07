@@ -1,0 +1,16 @@
+{
+  "_comment": "HU 기본 범위의 단일 출처. 프론트엔드(src/types/mask.ts, CornerstoneViewer)와 백엔드(backend/main.py)가 모두 이 파일을 읽는다. 장기 연부조직 범위는 근육·혈액·조영 증강과 겹치므로 '참고용 브러시 게이트'이며 자동 장기 분할 결과로 해석하면 안 된다. 뼈·폐·지방만 임계값 분할이 비교적 의미가 있다.",
+  "version": "2026-12-07",
+  "presets": [
+    { "id": "bone",   "segmentIndex": 1, "huMin": 200,   "huMax": 3000, "reference": false },
+    { "id": "liver",  "segmentIndex": 2, "huMin": 40,    "huMax": 80,   "reference": true  },
+    { "id": "kidney", "segmentIndex": 3, "huMin": 20,    "huMax": 60,   "reference": true  },
+    { "id": "lung",   "segmentIndex": 4, "huMin": -1000, "huMax": -400, "reference": false },
+    { "id": "spleen", "segmentIndex": 5, "huMin": 35,    "huMax": 65,   "reference": true  },
+    { "id": "heart",  "segmentIndex": 6, "huMin": 25,    "huMax": 55,   "reference": true  },
+    { "id": "fat",    "segmentIndex": 7, "huMin": -190,  "huMax": -30,  "reference": false },
+    { "id": "custom", "segmentIndex": 8, "huMin": -200,  "huMax": 1000, "reference": true  }
+  ],
+  "_backendPriority": "백엔드 /segment 는 아래 순서대로 덮어쓴다(뒤가 우선). 연부조직은 서로 겹치므로 결과는 참고용.",
+  "backendOrder": ["fat", "spleen", "heart", "kidney", "liver", "lung", "bone"]
+}

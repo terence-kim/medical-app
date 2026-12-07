@@ -166,7 +166,7 @@ export function dilate3D(
       const nLabel = mask[nx + ny * width + nz * width * height];
       if (nLabel === 0) continue;
       if (targetLabel !== undefined && nLabel !== targetLabel) continue;
-      // 여러 레이블이 겹칠 때 가장 낮은 인덱스 우선 (결절/암이 높은 인덱스라면 max로 변경)
+      // 여러 레이블이 겹칠 때 가장 낮은 인덱스 우선 (우선순위를 바꾸려면 max 로 변경)
       if (foundLabel === 0 || nLabel < foundLabel) foundLabel = nLabel;
     }
 

@@ -145,12 +145,27 @@ export async function createVolumeFromFiles(
             const p = px.split('\\');
             if (p.length === 2) { spacingY = parseFloat(p[0]) || 1; spacingX = parseFloat(p[1]) || 1; }
         }
+        // 슬라이스 간격은 반드시 IPP 차이로 계산한다.
+        // SliceThickness 는 "두께"이지 "간격"이 아니다: 겹침 재구성(두께 1.0 / 간격 0.5mm)에서
+        // 두께를 쓰면 3D 모델과 STL 이 Z 축으로 2배 늘어난다.
+        // 인접 간격의 중앙값을 써서 누락 슬라이스 하나에 흔들리지 않게 한다.
         if (zPairs.length > 1) {
-            spacingZ = Math.abs((zPairs[zPairs.length - 1].z - zPairs[0].z) / (zPairs.length - 1));
+            const gaps: number[] = [];
+            for (let i = 1; i < zPairs.length; i++) {
+                const g = Math.abs(zPairs[i].z - zPairs[i - 1].z);
+                if (g > 0.01) gaps.push(g);
+            }
+            if (gaps.length > 0) {
+                gaps.sort((a, b) => a - b);
+                spacingZ = gaps[Math.floor(gaps.length / 2)];
+            }
         }
-        const st = parseFloat(ds.string('x00180050') ?? '');
-        if (spacingZ < 0.01 || (st > 0 && Math.abs(spacingZ - st) > 0.1)) spacingZ = st || 1;
-        if (spacingZ <= 0) spacingZ = 1;
+        if (!(spacingZ > 0.01)) {
+            // IPP 가 없거나 모두 같을 때만 SliceThickness 로 대체
+            const st = parseFloat(ds.string('x00180050') ?? '');
+            spacingZ = st > 0 ? st : 1;
+            console.warn('[volumeLoader] IPP 로 슬라이스 간격을 계산할 수 없어 SliceThickness 를 사용합니다:', spacingZ);
+        }
         // Account for z-step in spacing
         spacingZ *= zStep;
 

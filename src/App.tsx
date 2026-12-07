@@ -5,6 +5,7 @@ import MPRViewer from './components/MPRViewer'
 import MPRSinglePane from './components/MPRSinglePane'
 import MaskPanel from './components/MaskPanel'
 import FindingsPanel from './components/FindingsPanel'
+import { RuoBanner, RuoConsentModal } from './components/RuoNotice'
 import { DEFAULT_MASKS, type Mask } from './types/mask'
 import { useMPRVolume } from './hooks/useMPRVolume'
 import {
@@ -12,6 +13,10 @@ import {
   openSegmentationFile,
   base64ToUint8,
 } from './utils/segmentationIO'
+import { selectPrimarySeries } from './utils/dicomSeries'
+import { anonymizeFileForUpload } from './utils/dicomAnonymizer'
+import { decodeAIResponse, type AILabelVolume } from './utils/aiLabelVolume'
+import { LOCAL_BACKEND_URL } from './services/localBackendApi'
 import './App.css'
 
 function App() {
@@ -63,7 +68,7 @@ function App() {
   // ── AI 상태 ──────────────────────────────────────────────────────────────
   const [aiAvailable, setAiAvailable] = useState(false);
   useEffect(() => {
-    fetch('http://localhost:8765/ai-status')
+    fetch(`${LOCAL_BACKEND_URL}/ai-status`)
       .then(r => r.json())
       .then(d => setAiAvailable(d.available === true))
       .catch(() => setAiAvailable(false));
@@ -82,7 +87,7 @@ function App() {
   const vtkSaveSegRef    = useRef<(() => { labelmap: Uint8Array; dims: { volW: number; volH: number; volD: number; xyScale: number; zStep: number } } | null) | null>(null);
   const vtkLoadSegRef    = useRef<((labelmap: Uint8Array, dims: { volW: number; volH: number; volD: number; xyScale: number; zStep: number }) => void) | null>(null);
   const vtkHUSegRef      = useRef<(() => Promise<void>) | null>(null);
-  const vtkAISegRef      = useRef<(() => Promise<void>) | null>(null);
+  const vtkAISegRef      = useRef<((seg: AILabelVolume) => Promise<void>) | null>(null);
   const vtkMeshOnlyRef   = useRef<(() => Promise<void>) | null>(null);
 
   const handleSaveSeg = useCallback(async () => {
@@ -125,24 +130,35 @@ function App() {
       return;
     }
     setIsGenerating(true);
-    showToast('AI 분할 중… (CPU ~5분 소요, GPU는 더 빠름)');
     try {
+      // 원본 PHI 가 백엔드 디스크에 남지 않도록 익명화한 사본만 전송
+      showToast(`AI 분할 준비 중… 익명화 (${selectedFiles.length}장)`);
       const formData = new FormData();
-      selectedFiles.forEach(f => formData.append('files', f));
-      const res = await fetch('http://localhost:8765/segment/ai', {
+      for (let i = 0; i < selectedFiles.length; i++) {
+        formData.append('files', await anonymizeFileForUpload(selectedFiles[i], i));
+        if (i % 32 === 31) await new Promise<void>(r => setTimeout(r, 0));
+      }
+      showToast('AI 분할 중… (CPU 약 3~10분, GPU는 더 빠름)');
+      const res = await fetch(`${LOCAL_BACKEND_URL}/segment/ai`, {
         method: 'POST',
         body: formData,
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail?.error ?? JSON.stringify(err.detail));
+        const detail = err.detail;
+        throw new Error(typeof detail === 'string' ? detail : detail?.error ?? `서버 오류 (${res.status})`);
       }
-      const json = await res.json();
-      showToast(`AI 분할 완료 (${json.duration_s?.toFixed(1)}s) — 3D 메쉬 생성 중…`);
-      // AI 분할 후 3D 메쉬 생성
-      await vtkMeshOnlyRef.current?.();
+      const seg = await decodeAIResponse(await res.json());
+      if (!vtkAISegRef.current) throw new Error('3D 뷰어가 준비되지 않았습니다.');
+      await vtkAISegRef.current(seg);
+      showToast(`AI 분할 결과 적용 완료 — ${seg.model} ${seg.modelVersion} · 연구용, 결과는 반드시 확인하세요.`);
     } catch (e) {
-      showToast('AI 분할 오류: ' + String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      showToast(
+        msg.includes('Failed to fetch')
+          ? 'AI 분할 오류: 백엔드(127.0.0.1:8765)에 연결할 수 없습니다. 서버가 실행 중인지 확인하세요.'
+          : 'AI 분할 오류: ' + msg,
+      );
     } finally {
       setIsGenerating(false);
     }
@@ -218,17 +234,26 @@ function App() {
   };
 
   // ── File handling ─────────────────────────────────────────────────────────
-  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (files && files.length > 0) {
       const candidateFiles = Array.from(files).filter(f => {
         const n = f.name.toLowerCase();
         return !n.endsWith('.json') && !n.endsWith('.txt') && !n.endsWith('.xml') && !n.endsWith('.ds_store');
       });
-      if (candidateFiles.length > 0) {
-        setSelectedFiles(candidateFiles);
+      event.target.value = '';
+      // 여러 시리즈가 섞여 있으면 하나의 볼륨으로 쌓이지 않도록 가장 큰 시리즈만 사용
+      const selection = candidateFiles.length > 0 ? await selectPrimarySeries(candidateFiles) : null;
+      if (selection && selection.files.length > 0) {
+        setSelectedFiles(selection.files);
         setCaseMeta(null);
         setVisibleOrganIds(null);
+        if (selection.seriesCount > 1) {
+          showToast(
+            `시리즈 ${selection.seriesCount}개가 발견되어 가장 큰 시리즈만 불러왔습니다` +
+            ` (${selection.files.length}장${selection.selected.description ? ' · ' + selection.selected.description : ''}).`,
+          );
+        }
       } else {
         showToast('선택한 폴더/파일에서 사용 가능한 DICOM 파일을 찾지 못했습니다.');
       }
@@ -245,6 +270,10 @@ function App() {
 
   return (
     <div className="flex flex-col h-screen w-full bg-[#0d0d1a] text-slate-200 font-sans overflow-hidden">
+
+      {/* ── 사용 목적 고지 (RUO) ─────────────────────────────────────────────── */}
+      <RuoBanner />
+      <RuoConsentModal />
 
       {/* ── Header toolbar (OHIF style) ─────────────────────────────────────── */}
       <header className="h-11 bg-[#16162a] border-b border-[#2d2d50] flex items-center px-3 gap-1.5 shrink-0">
@@ -540,10 +569,10 @@ function App() {
             <button
               onClick={() => setFindingsPanelOpen(v => !v)}
               className="shrink-0 h-7 flex items-center justify-center text-[10px] text-slate-500 hover:text-sky-400 hover:bg-[#1e1e38] transition-colors border-b border-[#2d2d50]"
-              title={findingsPanelOpen ? '소견 패널 닫기' : '소견/측정 패널 열기'}>
+              title={findingsPanelOpen ? '측정·메모 패널 닫기' : '측정·메모 패널 열기'}>
               {findingsPanelOpen
                 ? <><span className="text-[9px]">🏥</span><span className="ml-1 text-[9px]">▶</span></>
-                : <><span style={{ writingMode: 'vertical-rl', fontSize: 9 }}>🏥 소견</span></>
+                : <><span style={{ writingMode: 'vertical-rl', fontSize: 9 }}>📝 메모</span></>
               }
               {measItems.length > 0 && !findingsPanelOpen && (
                 <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 bg-sky-500 rounded-full" />

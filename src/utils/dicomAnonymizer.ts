@@ -3,8 +3,14 @@
  * ──────────────────────────────────────────────────────────────────────────
  * Task 1: 프론트엔드 DICOM 로드 및 익명화 (Anonymization)
  *
- * [보안 우선] 파일을 읽은 직후 메모리 상에서 PHI(Protected Health Information)
- * 태그를 'Anonymized'로 마스킹합니다. HIPAA Safe Harbor §164.514(b) 준수.
+ * [보안 우선] 파일을 읽은 직후 메모리 상에서 주요 PHI(Protected Health Information)
+ * 텍스트 태그를 마스킹합니다.
+ *
+ * ⚠ 한계 (HIPAA Safe Harbor / DICOM PS3.15 Basic Profile 을 충족하지 않음):
+ *   - Study/Series/SOP Instance UID 를 재생성하지 않음
+ *   - 사설(private) 태그, 시퀀스(SQ) 내부 값은 처리하지 않음
+ *   - 픽셀에 새겨진(burned-in) 텍스트는 제거하지 않음
+ *   연구 데이터 반출용으로 쓰려면 PS3.15 수준으로 보강해야 한다 (로드맵 Phase 2).
  *
  * 처리 흐름:
  *   File (drag-drop) → ArrayBuffer → dicom-parser Dataset
@@ -20,7 +26,7 @@ import dicomParserLib from 'dicom-parser';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DicomDataSet = ReturnType<typeof dicomParserLib.parseDicom>;
 
-// ── HIPAA Safe Harbor 기반 18가지 식별자 태그 목록 ─────────────────────────
+// ── 마스킹 대상 PHI 텍스트 태그 목록 ─────────────────────────────────────────
 // DICOM 표준 태그 키 형식: 'x' + GGGGEEEE (소문자 16진수)
 const PHI_TAG_MAP: Record<string, string> = {
   // 환자 정보
@@ -43,7 +49,6 @@ const PHI_TAG_MAP: Record<string, string> = {
   // 검사 식별
   'x00200010': 'StudyID',
   'x00080050': 'AccessionNumber',
-  'x00400275': 'RequestAttributesSequence',
   // 날짜 (연도만 보존, 월/일 마스킹)
   'x00080020': 'StudyDate',
   'x00080021': 'SeriesDate',
@@ -51,7 +56,28 @@ const PHI_TAG_MAP: Record<string, string> = {
   // 주소 / 연락처
   'x00101040': 'PatientAddress',
   'x00102297': 'ResponsiblePerson',
+  // 추가 식별 가능 텍스트 태그
+  'x00101000': 'OtherPatientIDs',
+  'x00101001': 'OtherPatientNames',
+  'x00101005': 'PatientBirthName',
+  'x00101060': 'PatientMotherBirthName',
+  'x00102154': 'PatientTelephoneNumbers',
+  'x00104000': 'PatientComments',
+  'x00081050': 'PerformingPhysicianName',
+  'x00081010': 'StationName',
+  'x00081040': 'InstitutionalDepartmentName',
+  'x00181000': 'DeviceSerialNumber',
+  'x00321032': 'RequestingPhysician',
+  'x00080030': 'StudyTime',
+  'x00080031': 'SeriesTime',
+  'x00080032': 'AcquisitionTime',
+  'x00080033': 'ContentTime',
+  'x00080023': 'ContentDate',
+  'x00100032': 'PatientBirthTime',
 };
+
+const DATE_TAGS = new Set(['x00080020', 'x00080021', 'x00080022', 'x00080023']);
+const TIME_TAGS = new Set(['x00080030', 'x00080031', 'x00080032', 'x00080033', 'x00100032']);
 
 // ── 타입 정의 ──────────────────────────────────────────────────────────────
 
@@ -115,38 +141,7 @@ export async function anonymizeDicom(
 
   // ── Step 2: [최우선/보안] PHI 태그 인-플레이스 마스킹 ─────────────────
   // ArrayBuffer를 직접 수정하여 Parser가 내부적으로 참조하는 동일 메모리를 덮습니다.
-  const redactedTags: string[] = [];
-
-  for (const [tagKey, tagName] of Object.entries(PHI_TAG_MAP)) {
-    const element = dataset.elements[tagKey];
-    if (!element || element.length === 0) continue;
-
-    // StudyDate는 연도만 보존 (YYYYMMDD → YYYY0101)
-    if (tagKey === 'x00080020' || tagKey === 'x00080021' || tagKey === 'x00080022') {
-      const originalDate = dataset.string(tagKey) ?? '';
-      if (originalDate.length >= 4) {
-        const yearOnly = originalDate.substring(0, 4) + '0101';
-        const encoded  = new TextEncoder().encode(yearOnly.padEnd(element.length, ' '));
-        byteArray.set(
-          encoded.subarray(0, Math.min(encoded.length, element.length)),
-          element.dataOffset
-        );
-        redactedTags.push(`${tagName}(연도만_보존)`);
-        continue;
-      }
-    }
-
-    // 일반 PHI: 'Anonymized_TagName' 으로 덮어쓰기
-    const replacement = `Anonymized_${tagName}`;
-    const encoded = new TextEncoder().encode(
-      replacement.substring(0, element.length).padEnd(element.length, ' ')
-    );
-    byteArray.set(
-      encoded.subarray(0, Math.min(encoded.length, element.length)),
-      element.dataOffset
-    );
-    redactedTags.push(tagName);
-  }
+  const redactedTags = redactPhiInPlace(byteArray, dataset);
 
   // ── Step 3: 픽셀 데이터 추출 및 HU 변환 ──────────────────────────────
   const rows      = dataset.uint16('x00280010') ?? 512;
@@ -257,6 +252,55 @@ export async function anonymizeDicomFiles(
   results.sort((a, b) => a.metadata.imagePositionZ - b.metadata.imagePositionZ);
 
   return results;
+}
+
+/**
+ * 파싱된 Dataset 이 가리키는 바이트 배열에서 PHI 텍스트 태그 값을 같은 길이로 덮어쓴다.
+ * 길이를 바꾸지 않으므로 파일 구조는 유지된다.
+ */
+function redactPhiInPlace(byteArray: Uint8Array, dataset: DicomDataSet): string[] {
+  const redacted: string[] = [];
+  const write = (offset: number, length: number, value: string) => {
+    const encoded = new TextEncoder().encode(value.substring(0, length).padEnd(length, ' '));
+    byteArray.set(encoded.subarray(0, length), offset);
+  };
+
+  for (const [tagKey, tagName] of Object.entries(PHI_TAG_MAP)) {
+    const element = dataset.elements[tagKey];
+    if (!element || element.length === 0) continue;
+    // 시퀀스(SQ)나 정의되지 않은 길이는 바이트 덮어쓰기로 처리하면 파일이 손상된다
+    if ((element as { items?: unknown }).items || element.length < 0 || element.length === 0xFFFFFFFF) continue;
+
+    if (DATE_TAGS.has(tagKey)) {
+      // 날짜는 연도만 보존 (YYYYMMDD → YYYY0101)
+      const original = dataset.string(tagKey) ?? '';
+      write(element.dataOffset, element.length, original.length >= 4 ? original.substring(0, 4) + '0101' : '');
+      redacted.push(`${tagName}(연도만_보존)`);
+    } else if (TIME_TAGS.has(tagKey)) {
+      write(element.dataOffset, element.length, '000000');
+      redacted.push(tagName);
+    } else if (tagKey === 'x00100040') {
+      write(element.dataOffset, element.length, 'O');
+      redacted.push(tagName);
+    } else {
+      write(element.dataOffset, element.length, `Anonymized_${tagName}`);
+      redacted.push(tagName);
+    }
+  }
+  return redacted;
+}
+
+/**
+ * 백엔드 업로드용: 원본 File 을 복사해 PHI 텍스트 태그를 마스킹한 새 File 을 만든다.
+ * 파일명은 원본을 쓰지 않는다 (환자 이름이 들어 있을 수 있음).
+ */
+export async function anonymizeFileForUpload(file: File, index: number): Promise<File> {
+  const byteArray = new Uint8Array((await file.arrayBuffer()).slice(0));
+  const dataset = dicomParserLib.parseDicom(byteArray);
+  redactPhiInPlace(byteArray, dataset);
+  return new File([byteArray as BlobPart], `slice_${String(index).padStart(5, '0')}.dcm`, {
+    type: 'application/dicom',
+  });
 }
 
 // ── 내부 유틸리티 ──────────────────────────────────────────────────────────
