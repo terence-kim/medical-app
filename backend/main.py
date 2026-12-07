@@ -40,6 +40,7 @@ import tempfile
 import shutil
 import uuid
 import zlib
+import gc
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mediseg")
@@ -195,6 +196,27 @@ def _read_dicom_series(dicom_dir: str):
     return reader.Execute(), len(series_ids)
 
 
+TS_INPUT_SPACING_MM = float(os.environ.get("MEDISEG_TS_SPACING_MM", "1.5"))
+
+
+def _downsample_for_ts(ref):
+    """원본 CT 를 TS_INPUT_SPACING_MM 등방성, int16 으로 리샘플 (원본보다 촘촘하게 만들지는 않음)."""
+    import SimpleITK as sitk
+
+    spacing = ref.GetSpacing()
+    size = ref.GetSize()
+    new_spacing = [max(TS_INPUT_SPACING_MM, s) for s in spacing]
+    new_size = [max(1, int(round(sz * sp / nsp))) for sz, sp, nsp in zip(size, spacing, new_spacing)]
+    return sitk.Resample(
+        ref, new_size, sitk.Transform(), sitk.sitkLinear,
+        ref.GetOrigin(), new_spacing, ref.GetDirection(), -1024, sitk.sitkInt16,
+    )
+
+
+def _is_out_of_memory(e: BaseException) -> bool:
+    return isinstance(e, MemoryError) or "not enough memory" in str(e) or "out of memory" in str(e).lower()
+
+
 def _run_totalsegmentator_sync(tmp: str) -> dict:
     """
     (스레드에서 실행) DICOM → NIfTI → TotalSegmentator → 원본 DICOM 격자로 리샘플.
@@ -209,8 +231,16 @@ def _run_totalsegmentator_sync(tmp: str) -> dict:
     dicom_dir = os.path.join(tmp, "dicom")
     ref, series_count = _read_dicom_series(dicom_dir)
 
+    # TotalSegmentator 입력은 1.5mm 등방성으로 미리 줄인다.
+    # 원본(예: 512×512×600, 0.7×0.7×0.5mm)을 그대로 넘기면 TS 내부에서 float64 로 통째로
+    # 읽어 수 GB 를 쓰고, 16GB PC 에서도 메모리 부족이 난다. fast 모드는 어차피 3mm 로
+    # 추론하므로 정확도 손실은 없고, 결과는 아래에서 원본 격자(ref)로 다시 리샘플한다.
+    work = _downsample_for_ts(ref)
     ct_path = os.path.join(tmp, "ct.nii.gz")
-    sitk.WriteImage(ref, ct_path)
+    sitk.WriteImage(work, ct_path)
+    logger.info(f"[TotalSegmentator] 입력 {ref.GetSize()} → {work.GetSize()} (1.5mm, int16)")
+    del work
+    gc.collect()
 
     output_dir = os.path.join(tmp, "output")
     os.makedirs(output_dir, exist_ok=True)
@@ -431,12 +461,19 @@ async def segment_ai(files: List[UploadFile] = File(...)):
         raise HTTPException(500, {"error": "백엔드 의존성이 없습니다 (SimpleITK / TotalSegmentator). 서버 로그를 확인하세요."})
     except ValueError as e:
         raise HTTPException(422, {"error": str(e)})
-    except Exception as e:
+    except Exception as e:   # MemoryError 포함
+        if _is_out_of_memory(e):
+            logger.error(f"[AI-Segment] 메모리 부족: {e}")
+            raise HTTPException(507, {"error": (
+                "메모리가 부족해 AI 분할을 끝내지 못했습니다. 다른 프로그램(브라우저 탭 등)을 닫고 다시 시도하세요. "
+                "계속 실패하면 MEDISEG_TS_SPACING_MM=2.0 으로 백엔드를 다시 시작해 입력 해상도를 낮출 수 있습니다."
+            )})
         # 내부 경로·스택 정보는 응답에 넣지 않고 서버 로그에만 남긴다.
         logger.error(f"[AI-Segment] 오류: {e}", exc_info=True)
         raise HTTPException(500, {"error": "AI 세그멘테이션 중 오류가 발생했습니다. 서버 로그를 확인하세요."})
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        gc.collect()   # 실패 후에도 수 GB 를 쥐고 있지 않도록
 
 
 if __name__ == "__main__":
